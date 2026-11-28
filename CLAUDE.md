@@ -128,10 +128,28 @@ the unread list with reading pane and the keyboard-help overlay, light and dark.
   (`dialect.go`) and the entry filters in `internal/models/entry`, except the
   entry upsert's NULL-safe inequality (`IS NOT` / `IS DISTINCT FROM`), a
   deliberate hand-dispatched SQLite/PostgreSQL pair, since a blanket `IS NOT`
-  rewrite would corrupt every `IS NOT NULL`. Migrations:
-  `migrations/{sqlite,postgres}/`. The database file stays compatible with the
-  Rust releases: do not add a migration or change a stored format without a
-  decision recorded in the PR.
+  rewrite would corrupt every `IS NOT NULL`.
+- **Do not add a migration or change a stored format without a decision recorded
+  in the PR.** Schema changes go in both `migrations/sqlite/` and
+  `migrations/postgres/` as `<version>_<description>.sql`, numbered on from
+  `0016_baseline.sql`. Each runs in one transaction with the version bump
+  (`PRAGMA user_version`; the one-row `rdrs_schema_version` table on
+  PostgreSQL).
+  - Released migration files never change. Nothing checks them, so an edit would
+    reach new databases only.
+  - Make a new script safe to run again where SQL allows (`IF [NOT] EXISTS`,
+    data changes that find nothing to do): a restored SQLite `.dump` loses
+    `user_version`, so every script after the baseline runs again.
+    `ADD COLUMN` cannot be.
+  - `PRAGMA foreign_keys=OFF` is ignored inside a transaction: rebuilding a
+    referenced table cascade-deletes its children.
+  - Keep the `_sqlx_migrations` row `99999999999999` (written by the baseline
+    script, or by `writeSentinel` where the script is skipped): it makes releases
+    0.59.0 to 0.100.2 refuse the database, and proves where a database that lost
+    its version comes from. A database below version 16 (before v0.92.0) is
+    refused.
+    `internal/migrate/old_database_test.go` holds the old schema the baseline
+    must match.
 - **Background DB work must call `db.Background()`** to yield to interactive
   SQLite writes (no-op on PostgreSQL).
 - **`RDRS_SECRET` is the one root key**: session cookie, image proxy, GReader

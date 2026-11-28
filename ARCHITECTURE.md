@@ -166,13 +166,26 @@ requests (bad JSON, missing form field) get plain-text rejections.
 
 ### Schema & Migrations (`migrations/`)
 
-Embedded per backend (`migrations/sqlite/`, `migrations/postgres/`) and applied
-at startup by `internal/migrate`. Schemas are equivalent; dialect differences
-(`BIGINT` for non-id integers, `GENERATED ALWAYS AS IDENTITY`) live in the
-Postgres migrations. The runner keeps the `_sqlx_migrations` bookkeeping table
-byte-compatible with sqlx (checksums, PostgreSQL advisory lock), so a database
-written by the earlier Rust releases keeps working: never reformat or edit an
-applied migration.
+Embedded per backend (`migrations/sqlite/`, `migrations/postgres/`) as
+`<version>_<description>.sql` and applied at startup by `internal/migrate`.
+Schemas are equivalent; dialect differences (`BIGINT` for non-id integers,
+`GENERATED ALWAYS AS IDENTITY`) live in the Postgres migrations.
+
+- A database remembers the version it has reached: `PRAGMA user_version` on
+  SQLite, the one row of `rdrs_schema_version` (looked up in `current_schema()`
+  only) on PostgreSQL. A version newer than the binary knows is refused.
+- Only scripts above that version run. Each shares one transaction with its
+  version bump, and the version is read again under the write lock: `BEGIN
+  IMMEDIATE` on SQLite, and on PostgreSQL an advisory lock (the id sqlx uses) in
+  a `READ COMMITTED` transaction.
+- Nothing checksums the scripts, so a released one never changes.
+- `0016_baseline.sql` creates the whole schema of version 16 on an empty
+  database. A database that releases 0.92.0 to 0.100.2 brought to that version,
+  as its `_sqlx_migrations` records show, is only marked. Any other non-empty
+  database is refused and left untouched.
+- The row `99999999999999` added to `_sqlx_migrations` makes releases 0.59.0 to
+  0.100.2 refuse the database afterwards. Earlier releases never read that table
+  and still start on it.
 
 | Table | Purpose |
 |-------|---------|
@@ -452,8 +465,6 @@ authentik, Traefik ForwardAuth), falling back to normal cookie login.
   be client-spoofable), then `X-Real-IP`, then the peer.
 - `last_seen_at` is bumped on authenticated requests, throttled to once per
   minute per session (`models.TouchLastSeen`).
-- Migration `0002_add_session_metadata` **drops and recreates `session`**:
-  upgrading past it signs everyone out.
 
 **Auth-mode indicator:** the sidebar shows an **SSO** pill when the request came
 via forward-auth (computed per request; `via_forward_auth` on the principal and
