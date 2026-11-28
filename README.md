@@ -397,6 +397,22 @@ Multi-stage build on a distroless base; see
   `img-src 'self'`) assumes `RDRS_PUBLIC_BASE_URL` is the origin browsers use;
   otherwise proxied article images are blocked.
 
+## Upgrading
+
+rdrs upgrades its database when it starts. Back the database up first.
+
+- **Upgrade from 0.92.0 or later.** An older database is refused and left
+  untouched: start `ghcr.io/henry40408/rdrs:0.100.2` on it once, then upgrade.
+- **There is no way back.** Releases 0.59.0 to 0.100.2 refuse to start against
+  an upgraded database (they report a missing migration). Releases before 0.59.0
+  do not check and do start on it: never run one against it. To downgrade,
+  restore the backup.
+- **Back up SQLite with `.backup`** (or copy the file while rdrs is stopped). A
+  `.dump` leaves out the schema version, so after restoring one rdrs runs its
+  later migrations again, which one of them may not survive. To avoid that,
+  before the first start copy the number that `PRAGMA user_version;` reports for
+  the original, by running `PRAGMA user_version = <number>;` on the restored file.
+
 ## Development
 
 ### Prerequisites

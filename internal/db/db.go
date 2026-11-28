@@ -259,9 +259,9 @@ var (
 	_ Executor = (*Tx)(nil)
 )
 
-// Conn pins one connection for work that needs session state, such as the
-// migrator's PostgreSQL advisory lock. It skips write-priority admission, so
-// use it only before the server starts.
+// Conn pins one connection for work that must go around the Tx wrapper, such as
+// the migrator, which picks its own isolation level and runs scripts as written.
+// It skips write-priority admission, so use it only before the server starts.
 func (d *DB) Conn(ctx context.Context) (*sql.Conn, error) {
 	return d.pool.Conn(ctx)
 }

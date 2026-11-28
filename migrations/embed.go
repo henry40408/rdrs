@@ -1,6 +1,6 @@
-// Package migrations embeds the SQL migration files. The files are shared with
-// the Rust build, so they must never be reformatted: their SHA-384 checksums
-// are recorded in every existing database.
+// Package migrations embeds the SQL migration files, one directory per backend.
+// Nothing checks the files, so a released one must never change: an edit would
+// reach new databases only.
 package migrations
 
 import "embed"

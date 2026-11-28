@@ -1,61 +1,72 @@
-// Package migrate applies the embedded SQL migrations and keeps the
-// _sqlx_migrations bookkeeping table byte-compatible with sqlx 0.9, so a
-// database can move between the Rust and Go builds.
+// Package migrate brings a database to the latest schema this build has. The
+// scripts are migrations/<backend>/<version>_<description>.sql, and a database
+// remembers the version it has reached: in PRAGMA user_version on SQLite, in the
+// one row of rdrs_schema_version on PostgreSQL. Nothing checksums the scripts.
 package migrate
 
 import (
 	"cmp"
 	"context"
-	"crypto/sha512"
 	"database/sql"
-	"errors"
 	"fmt"
 	"hash/crc32"
 	"io/fs"
 	"log/slog"
 	"path"
+	"regexp"
 	"slices"
 	"strconv"
-	"strings"
-	"time"
 
 	"github.com/henry40408/rdrs/internal/db"
 	"github.com/henry40408/rdrs/migrations"
 )
 
-const (
-	tableName = "_sqlx_migrations"
-	// noTransactionMarker opts a migration out of its wrapping transaction.
-	noTransactionMarker = "-- no-transaction"
-	// advisoryLockSalt is the constant sqlx multiplies the CRC-32 of the
-	// database name by; matching it keeps Rust and Go instances mutually
-	// exclusive while one of them migrates.
-	advisoryLockSalt = 0x3d32ad9e
-)
+// advisoryLockSalt is sqlx's constant. Releases up to 0.100 lock
+// salt * crc32(database) while they migrate, so taking the same lock makes one
+// of them that starts at the same time wait as well.
+const advisoryLockSalt = 0x3d32ad9e
 
-// Sentinel errors, matching sqlx's MigrateError variants.
-var (
-	ErrDirty           = errors.New("migration was partially applied; fix the database manually")
-	ErrVersionMismatch = errors.New("migration was previously applied but has been modified")
-	ErrVersionMissing  = errors.New("migration was applied but is missing from the embedded set")
-)
+// migrationFileName is `<version>_<description>.sql`.
+var migrationFileName = regexp.MustCompile(`^(\d+)_.+\.sql$`)
 
-// Migration is one embedded SQL file.
-type Migration struct {
-	Version     int64
-	Description string
-	SQL         string
-	Checksum    []byte
-	NoTx        bool
+// migration brings the schema to version.
+type migration struct {
+	version int64
+	sql     string
 }
 
-// Run applies every pending migration for the database's backend.
+// versionRange holds the first and the latest schema version this build has.
+type versionRange struct {
+	baseline, latest int64
+}
+
+func (r versionRange) refuseNewer(current int64) error {
+	if current > r.latest {
+		return fmt.Errorf("database schema version %d is newer than %d, the latest this rdrs knows; run a newer rdrs",
+			current, r.latest)
+	}
+	return nil
+}
+
+// migrator is what every step of one run needs.
+type migrator struct {
+	conn    *sql.Conn
+	dialect db.Dialect
+	known   versionRange
+}
+
+// Run applies every pending migration for the database's backend. It takes no
+// write-priority admission, so call it before the server starts.
 func Run(ctx context.Context, database *db.DB) error {
+	return runFrom(ctx, database, migrations.FS)
+}
+
+func runFrom(ctx context.Context, database *db.DB, files fs.FS) error {
 	dir := "sqlite"
 	if database.IsPostgres() {
 		dir = "postgres"
 	}
-	all, err := load(migrations.FS, dir)
+	all, err := load(files, dir)
 	if err != nil {
 		return err
 	}
@@ -64,233 +75,192 @@ func Run(ctx context.Context, database *db.DB) error {
 		return fmt.Errorf("migrate: acquire connection: %w", err)
 	}
 	defer func() { _ = conn.Close() }()
-
-	if database.IsPostgres() {
-		unlock, err := lockPostgres(ctx, conn)
-		if err != nil {
-			return err
-		}
-		defer unlock()
-	}
-	return apply(ctx, conn, database.Dialect(), all)
+	known := versionRange{baseline: all[0].version, latest: all[len(all)-1].version}
+	return migrator{conn: conn, dialect: database.Dialect(), known: known}.apply(ctx, all)
 }
 
-// load reads dir/NNNN_some_description.sql files in version order.
-func load(fsys fs.FS, dir string) ([]Migration, error) {
-	entries, err := fs.ReadDir(fsys, dir)
+func (m migrator) apply(ctx context.Context, all []migration) error {
+	current, err := m.schemaVersion(ctx, m.conn)
 	if err != nil {
-		return nil, fmt.Errorf("migrate: read %s: %w", dir, err)
+		return fmt.Errorf("migrate: %w", err)
 	}
-	var all []Migration
-	for _, entry := range entries {
-		if !isMigrationFile(entry) {
+	if err := m.known.refuseNewer(current); err != nil {
+		return fmt.Errorf("migrate: %w", err)
+	}
+	for _, next := range all {
+		if next.version <= current {
 			continue
 		}
-		if strings.HasSuffix(entry.Name(), ".up.sql") || strings.HasSuffix(entry.Name(), ".down.sql") {
-			return nil, fmt.Errorf("migrate: %s: reversible migrations are not supported", entry.Name())
+		if err := m.applyOne(ctx, next); err != nil {
+			return fmt.Errorf("migrate: version %d: %w", next.version, err)
 		}
-		raw, err := fs.ReadFile(fsys, path.Join(dir, entry.Name()))
-		if err != nil {
-			return nil, fmt.Errorf("migrate: read %s: %w", entry.Name(), err)
-		}
-		migration, err := parse(entry.Name(), raw)
-		if err != nil {
-			return nil, err
-		}
-		all = append(all, migration)
-	}
-	slices.SortFunc(all, func(a, b Migration) int { return cmp.Compare(a.Version, b.Version) })
-	return all, nil
-}
-
-// isMigrationFile mirrors sqlx, which skips directories, non-.sql files and
-// names without an underscore (a README.sql, say) rather than failing.
-func isMigrationFile(entry fs.DirEntry) bool {
-	name := entry.Name()
-	return !entry.IsDir() && strings.HasSuffix(name, ".sql") && strings.Contains(name, "_")
-}
-
-func parse(fileName string, raw []byte) (Migration, error) {
-	stem := strings.TrimSuffix(fileName, ".sql")
-	versionText, description, found := strings.Cut(stem, "_")
-	if !found {
-		return Migration{}, fmt.Errorf("migrate: %s: expected NNNN_description.sql", fileName)
-	}
-	version, err := strconv.ParseInt(versionText, 10, 64)
-	if err != nil {
-		return Migration{}, fmt.Errorf("migrate: %s: bad version: %w", fileName, err)
-	}
-	sum := sha512.Sum384(raw)
-	text := string(raw)
-	return Migration{
-		Version:     version,
-		Description: strings.ReplaceAll(description, "_", " "),
-		SQL:         text,
-		Checksum:    sum[:],
-		NoTx:        strings.HasPrefix(text, noTransactionMarker),
-	}, nil
-}
-
-// lockPostgres takes the session-level advisory lock sqlx uses, so concurrent
-// processes migrate one at a time.
-func lockPostgres(ctx context.Context, conn *sql.Conn) (unlock func(), err error) {
-	var name string
-	if err := conn.QueryRowContext(ctx, "SELECT current_database()").Scan(&name); err != nil {
-		return nil, fmt.Errorf("migrate: current_database: %w", err)
-	}
-	lockID := advisoryLockSalt * int64(crc32.ChecksumIEEE([]byte(name)))
-	if _, err := conn.ExecContext(ctx, "SELECT pg_advisory_lock($1)", lockID); err != nil {
-		return nil, fmt.Errorf("migrate: advisory lock: %w", err)
-	}
-	return func() {
-		// The caller's context may already be cancelled; the lock must still go.
-		_, _ = conn.ExecContext(context.WithoutCancel(ctx), "SELECT pg_advisory_unlock($1)", lockID)
-	}, nil
-}
-
-func apply(ctx context.Context, conn *sql.Conn, dialect db.Dialect, all []Migration) error {
-	if err := ensureTable(ctx, conn, dialect); err != nil {
-		return err
-	}
-	if err := checkNotDirty(ctx, conn); err != nil {
-		return err
-	}
-	applied, err := listApplied(ctx, conn)
-	if err != nil {
-		return err
-	}
-	if err := validate(applied, all); err != nil {
-		return err
-	}
-	for _, migration := range all {
-		checksum, done := applied[migration.Version]
-		if done {
-			if string(checksum) != string(migration.Checksum) {
-				return fmt.Errorf("migrate: version %d: %w", migration.Version, ErrVersionMismatch)
-			}
-			continue
-		}
-		if err := applyOne(ctx, conn, migration); err != nil {
-			return err
-		}
-		slog.Info("applied migration", "event", "db.migration_applied", "version", migration.Version, "description", migration.Description)
 	}
 	return nil
 }
 
-func ensureTable(ctx context.Context, conn *sql.Conn, dialect db.Dialect) error {
-	timestamp, blob := "TIMESTAMP", "BLOB"
-	if dialect == db.DialectPostgres {
-		timestamp, blob = "TIMESTAMPTZ", "BYTEA"
-	}
-	installedOn := "CURRENT_TIMESTAMP"
-	if dialect == db.DialectPostgres {
-		installedOn = "now()"
-	}
-	query := fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
-    version BIGINT PRIMARY KEY,
-    description TEXT NOT NULL,
-    installed_on %s NOT NULL DEFAULT %s,
-    success BOOLEAN NOT NULL,
-    checksum %s NOT NULL,
-    execution_time BIGINT NOT NULL
-)`, tableName, timestamp, installedOn, blob)
-	if _, err := conn.ExecContext(ctx, query); err != nil {
-		return fmt.Errorf("migrate: create %s: %w", tableName, err)
-	}
-	return nil
-}
-
-func checkNotDirty(ctx context.Context, conn *sql.Conn) error {
-	var version int64
-	err := conn.QueryRowContext(ctx,
-		"SELECT version FROM "+tableName+" WHERE success = false ORDER BY version LIMIT 1").Scan(&version)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("migrate: dirty check: %w", err)
-	}
-	return fmt.Errorf("migrate: version %d: %w", version, ErrDirty)
-}
-
-// listApplied maps each applied version to its recorded checksum.
-func listApplied(ctx context.Context, conn *sql.Conn) (map[int64][]byte, error) {
-	rows, err := conn.QueryContext(ctx, "SELECT version, checksum FROM "+tableName+" ORDER BY version")
-	if err != nil {
-		return nil, fmt.Errorf("migrate: list applied: %w", err)
-	}
-	defer func() { _ = rows.Close() }()
-	applied := map[int64][]byte{}
-	for rows.Next() {
-		var version int64
-		var checksum []byte
-		if err := rows.Scan(&version, &checksum); err != nil {
-			return nil, fmt.Errorf("migrate: scan applied: %w", err)
-		}
-		applied[version] = checksum
-	}
-	return applied, rows.Err()
-}
-
-// validate rejects a database that has migrations this binary does not know,
-// which means it was migrated by a newer build.
-func validate(applied map[int64][]byte, all []Migration) error {
-	known := make(map[int64]bool, len(all))
-	for _, migration := range all {
-		known[migration.Version] = true
-	}
-	missing := make([]int64, 0)
-	for version := range applied {
-		if !known[version] {
-			missing = append(missing, version)
-		}
-	}
-	if len(missing) == 0 {
-		return nil
-	}
-	slices.Sort(missing)
-	return fmt.Errorf("migrate: version %d: %w", missing[0], ErrVersionMissing)
-}
-
-// applyOne runs the script and its bookkeeping row together, so a crash never
-// leaves a migration applied but unrecorded. execution_time can only be known
-// afterwards, hence the -1 placeholder and the follow-up update.
-func applyOne(ctx context.Context, conn *sql.Conn, migration Migration) error {
-	start := time.Now()
-	if err := runScript(ctx, conn, migration); err != nil {
-		return fmt.Errorf("migrate: version %d: %w", migration.Version, err)
-	}
-	_, err := conn.ExecContext(ctx,
-		"UPDATE "+tableName+" SET execution_time = $1 WHERE version = $2",
-		time.Since(start).Nanoseconds(), migration.Version)
-	if err != nil {
-		return fmt.Errorf("migrate: version %d: record execution time: %w", migration.Version, err)
-	}
-	return nil
-}
-
-const insertApplied = "INSERT INTO " + tableName +
-	" (version, description, success, checksum, execution_time) VALUES ($1, $2, TRUE, $3, -1)"
-
-func runScript(ctx context.Context, conn *sql.Conn, migration Migration) error {
-	if migration.NoTx {
-		if _, err := conn.ExecContext(ctx, migration.SQL); err != nil {
-			return err
-		}
-		_, err := conn.ExecContext(ctx, insertApplied, migration.Version, migration.Description, migration.Checksum)
-		return err
-	}
-	tx, err := conn.BeginTx(ctx, nil)
+// applyOne runs the script and records its version in one transaction, so a
+// failure leaves neither half behind.
+func (m migrator) applyOne(ctx context.Context, next migration) error {
+	// On SQLite the DSN's _txlock=immediate takes the write lock here.
+	tx, err := m.conn.BeginTx(ctx, m.txOptions())
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, migration.SQL); err != nil {
+	current, err := m.lockedSchemaVersion(ctx, tx)
+	if err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, insertApplied, migration.Version, migration.Description, migration.Checksum); err != nil {
+	if err := m.known.refuseNewer(current); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if current >= next.version {
+		return nil
+	}
+	if next.version == m.known.baseline {
+		err = m.applyBaseline(ctx, tx, next)
+	} else {
+		_, err = tx.ExecContext(ctx, next.sql)
+	}
+	if err != nil {
+		return err
+	}
+	if err := m.recordSchemaVersion(ctx, tx, next.version); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	slog.Info("applied migration", "event", "db.migration_applied", "version", next.version)
+	return nil
+}
+
+// txOptions: under a stricter default isolation, PostgreSQL takes the snapshot
+// before the advisory lock, and the version read under the lock would miss what
+// the previous holder committed.
+func (m migrator) txOptions() *sql.TxOptions {
+	if m.dialect != db.DialectPostgres {
+		return nil
+	}
+	return &sql.TxOptions{Isolation: sql.LevelReadCommitted}
+}
+
+// lockedSchemaVersion reads the version again once no other process can change
+// it: another one, maybe a newer rdrs, may have got here first.
+func (m migrator) lockedSchemaVersion(ctx context.Context, tx *sql.Tx) (int64, error) {
+	if m.dialect == db.DialectPostgres {
+		if err := lockPostgres(ctx, tx); err != nil {
+			return 0, err
+		}
+	}
+	return m.schemaVersion(ctx, tx)
+}
+
+// lockPostgres serialises concurrent starts until tx ends.
+func lockPostgres(ctx context.Context, tx *sql.Tx) error {
+	var database string
+	if err := tx.QueryRowContext(ctx, "SELECT current_database()").Scan(&database); err != nil {
+		return fmt.Errorf("current_database: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, "SELECT pg_advisory_xact_lock($1)", advisoryLockID(database)); err != nil {
+		return fmt.Errorf("advisory lock: %w", err)
+	}
+	return nil
+}
+
+func advisoryLockID(database string) int64 {
+	return int64(advisoryLockSalt) * int64(crc32.ChecksumIEEE([]byte(database)))
+}
+
+// rowQuerier is what *sql.Conn and *sql.Tx share to read one row.
+type rowQuerier interface {
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+}
+
+// schemaVersion is 0 for a database no migration has been recorded in. The
+// PostgreSQL table carries rdrs's name because the schema may be shared.
+func (m migrator) schemaVersion(ctx context.Context, q rowQuerier) (int64, error) {
+	query := "PRAGMA user_version"
+	if m.dialect == db.DialectPostgres {
+		// pg_tables, not to_regclass: a lookup cached before another process
+		// created the table could still answer that it is missing.
+		var recorded bool
+		err := q.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_tables
+			WHERE tablename = 'rdrs_schema_version' AND schemaname = current_schema())`).Scan(&recorded)
+		if err != nil {
+			return 0, fmt.Errorf("find schema version: %w", err)
+		}
+		if !recorded {
+			return 0, nil
+		}
+		query = "SELECT coalesce(max(version), 0) FROM rdrs_schema_version"
+	}
+	var version int64
+	if err := q.QueryRowContext(ctx, query).Scan(&version); err != nil {
+		return 0, fmt.Errorf("read schema version: %w", err)
+	}
+	return version, nil
+}
+
+func (m migrator) recordSchemaVersion(ctx context.Context, tx *sql.Tx, version int64) error {
+	if m.dialect == db.DialectSQLite {
+		// A PRAGMA takes no bound parameters.
+		_, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", version))
+		return err
+	}
+	// The primary key and the check allow one row only.
+	_, err := tx.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS rdrs_schema_version (
+		singleton BOOLEAN PRIMARY KEY DEFAULT TRUE CHECK (singleton),
+		version BIGINT NOT NULL
+	)`)
+	if err != nil {
+		return err
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO rdrs_schema_version (version) VALUES ($1)
+		ON CONFLICT (singleton) DO UPDATE SET version = EXCLUDED.version`, version)
+	return err
+}
+
+// load reads the scripts in dir, ordered by version. The first one is the
+// baseline: it creates the whole schema of its version.
+func load(files fs.FS, dir string) ([]migration, error) {
+	names, err := fs.Glob(files, dir+"/*.sql")
+	if err != nil {
+		return nil, fmt.Errorf("migrate: list %s: %w", dir, err)
+	}
+	if len(names) == 0 {
+		return nil, fmt.Errorf("migrate: no migration files in %s", dir)
+	}
+	all := make([]migration, 0, len(names))
+	for _, name := range names {
+		next, err := readMigration(files, name)
+		if err != nil {
+			return nil, err
+		}
+		all = append(all, next)
+	}
+	slices.SortFunc(all, func(a, b migration) int { return cmp.Compare(a.version, b.version) })
+	for i := 1; i < len(all); i++ {
+		if all[i].version == all[i-1].version {
+			return nil, fmt.Errorf("migrate: two files have version %d", all[i].version)
+		}
+	}
+	return all, nil
+}
+
+func readMigration(files fs.FS, name string) (migration, error) {
+	parts := migrationFileName.FindStringSubmatch(path.Base(name))
+	if parts == nil {
+		return migration{}, fmt.Errorf("migrate: %s is not named <version>_<description>.sql", name)
+	}
+	// user_version is a signed 32-bit integer, and 0 means no migration yet.
+	version, err := strconv.ParseInt(parts[1], 10, 32)
+	if err != nil || version == 0 {
+		return migration{}, fmt.Errorf("migrate: %s: the version must be from 1 to 2147483647", name)
+	}
+	content, err := fs.ReadFile(files, name)
+	if err != nil {
+		return migration{}, fmt.Errorf("migrate: read %s: %w", name, err)
+	}
+	return migration{version: version, sql: string(content)}, nil
 }

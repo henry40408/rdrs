@@ -149,10 +149,10 @@ type AdminDatabaseStats struct {
 
 // The count halves of GetPersonalOverview, hoisted for the query-plan test.
 //
-// The read count needs idx_entry_feed_read_sort (migration 0011). The starred
-// count uses feed_id IN (SELECT ...) on purpose: a join makes SQLite pick
+// The read count needs idx_entry_feed_read_sort. The starred count uses
+// feed_id IN (SELECT ...) on purpose: a join makes SQLite pick
 // idx_entry_starred_sort and pay a table lookup per row, instead of
-// idx_entry_feed_starred_sort (0013).
+// idx_entry_feed_starred_sort.
 const (
 	totalEntriesSQL = `
 		SELECT COUNT(e.id)
@@ -215,9 +215,9 @@ func GetPersonalOverview(ctx context.Context, e db.Executor, userID int64, from,
 
 // readInstantsSQL returns each read instant rather than a per-day count,
 // because which day an instant belongs to depends on the user's timezone,
-// which SQLite cannot apply. It needs idx_entry_feed_read_at to stay covering
-// (see 0012). The instants are selected as text so one unreadable row is
-// skipped instead of failing the whole chart.
+// which SQLite cannot apply. It needs idx_entry_feed_read_at to stay covering.
+// The instants are selected as text so one unreadable row is skipped instead of
+// failing the whole chart.
 func readInstantsSQL(d db.Dialect) string {
 	return `SELECT ` + d.CursorTS("e.read_at") + `
 		FROM entry e
