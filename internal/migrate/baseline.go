@@ -46,10 +46,36 @@ func (m migrator) applyBaseline(ctx context.Context, tx *sql.Tx, baseline migrat
 		return err
 	}
 	if exists {
+		if m.dialect == db.DialectSQLite {
+			if err := repairLegacyColumns(ctx, tx); err != nil {
+				return err
+			}
+		}
 		return writeSentinel(ctx, tx)
 	}
 	_, err = tx.ExecContext(ctx, baseline.sql)
 	return err
+}
+
+// Releases from 0.59 used CREATE TABLE IF NOT EXISTS for their first
+// migration. A database that skipped the last pre-0.59 SQLite migrations
+// can therefore have all sixteen records but still lack these columns.
+func repairLegacyColumns(ctx context.Context, tx *sql.Tx) error {
+	for _, step := range []struct{ table, column, statement string }{
+		{"user_settings", "retention_read_days", "ALTER TABLE user_settings ADD COLUMN retention_read_days INTEGER NOT NULL DEFAULT 0"},
+		{"entry", "content_text", "ALTER TABLE entry ADD COLUMN content_text TEXT"},
+	} {
+		var present bool
+		if err := tx.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name = ?)", step.table, step.column).Scan(&present); err != nil {
+			return fmt.Errorf("inspect %s: %w", step.table, err)
+		}
+		if !present {
+			if _, err := tx.ExecContext(ctx, step.statement); err != nil {
+				return fmt.Errorf("restore %s: %w", step.column, err)
+			}
+		}
+	}
+	return nil
 }
 
 // writeSentinel does what the end of the baseline script does.
@@ -83,8 +109,11 @@ func (m migrator) baselineExists(ctx context.Context, tx *sql.Tx, version int64)
 			return reached, err
 		}
 	}
-	return false, fmt.Errorf("the database is not empty and has no complete record of schema version %d; "+
-		"if it is from an older rdrs, start a release from 0.92.0 to 0.100.2 on it once, then upgrade", version)
+	hint := "start a release from 0.92.0 to 0.100.2 once, then upgrade"
+	if m.dialect == db.DialectSQLite && records == 0 {
+		hint = "for SQLite databases from before 0.59.0, run 0.58.5 first, then " + hint
+	}
+	return false, fmt.Errorf("the database is not empty and has no complete record of schema version %d; %s", version, hint)
 }
 
 func recordsReach(ctx context.Context, tx *sql.Tx, version int64) (bool, error) {

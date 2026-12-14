@@ -401,8 +401,12 @@ Multi-stage build on a distroless base; see
 
 rdrs upgrades its database when it starts. Back the database up first.
 
-- **Upgrade from 0.92.0 or later.** An older database is refused and left
-  untouched: start `ghcr.io/henry40408/rdrs:0.100.2` on it once, then upgrade.
+- **SQLite before 0.59.0.** Start 0.58.5 once and stop it before proceeding to
+  0.100.2. This adds and populates the feed bucket needed by later indexes.
+  Skip this step if 0.59.0 or later already migrated the database.
+- **Before 0.92.0, on either database.** Start
+  `ghcr.io/henry40408/rdrs:0.100.2` once, then stop it and upgrade.
+  From 0.92.0 or later, upgrade directly.
 - **There is no way back.** Releases 0.59.0 to 0.100.2 refuse to start against
   an upgraded database (they report a missing migration). Releases before 0.59.0
   do not check and do start on it: never run one against it. To downgrade,

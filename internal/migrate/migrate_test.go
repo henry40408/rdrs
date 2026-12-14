@@ -171,7 +171,7 @@ func TestDatabasesWithoutACompleteRecordAreRefusedUntouched(t *testing.T) {
 			openOld, "UPDATE _sqlx_migrations SET description = 'x' WHERE version = 16", "no complete record",
 		},
 		"a failed step":     {openOld, "UPDATE _sqlx_migrations SET success = FALSE WHERE version = 3", "no complete record"},
-		"no records at all": {openOld, "DROP TABLE _sqlx_migrations", "no complete record"},
+		"no records at all": {openOld, "DROP TABLE _sqlx_migrations", "run 0.58.5 first"},
 		"records of another shape": {
 			openEmpty, "CREATE TABLE _sqlx_migrations (x INTEGER)", "read old migration records",
 		},
@@ -479,4 +479,16 @@ func TestAdvisoryLockIDIsTheOneOldReleasesUse(t *testing.T) {
 	if got := advisoryLockID("rdrs"); got != 2130194940207162902 {
 		t.Errorf("got %d", got)
 	}
+}
+
+func TestSkippedSQLiteMigrations(t *testing.T) {
+	database := openOld(t)
+	mustExec(t, database, "ALTER TABLE user_settings DROP COLUMN retention_read_days")
+	mustExec(t, database, "ALTER TABLE entry DROP COLUMN content_text")
+	mustExec(t, database, "PRAGMA user_version = 4")
+	mustRun(t, database)
+	expectStrings(t, database, "SELECT guid FROM entry WHERE content_text IS NULL", "first")
+	mustExec(t, database, "INSERT OR IGNORE INTO user_settings (user_id) VALUES (1)")
+	expectStrings(t, database, "SELECT retention_read_days FROM user_settings WHERE user_id = 1", "0")
+	mustRun(t, database)
 }
